@@ -47,7 +47,7 @@ const NEAR=12;      // capture distance in metres
 const CLOSE=20;     // inside this, GPS direction is unreliable, so use the "very close" sound
 const CONE=20;      // aim tolerance in degrees
 const wrap=d=>((d+180)%360+360)%360-180;
-let me=null,speed=0,course=null,fixAt=0,target=null,head=null,rawHead=null,tiltAt=0,compass=null,compassAcc=null,northFrom='',flat=false,north=null,absolute=false,on=false,held=0,start=0,last=0,nextBeat=0,nextSay=0,peeking=false,ctx,out,lock,watch;
+let me=null,speed=0,course=null,fixAt=0,target=null,head=null,rawHead=null,tiltAt=0,compass=null,compassAcc=null,northFrom='',northAt=0,flat=false,north=null,absolute=false,on=false,held=0,start=0,last=0,nextBeat=0,nextSay=0,peeking=false,ctx,out,lock,watch;
 $('ticks').innerHTML=Array.from({length:36},(_,i)=>`<path d="M0 -172V${i%9?-164:-150}" transform="rotate(${i*10})"/>`).join('')+['N','E','S','W'].map((t,i)=>`<text transform="rotate(${i*90})" y="-108" text-anchor="middle" stroke="none" fill="${i?'#d9b9c9':'#ff6a4d'}" font-size="26" font-weight="700">${t}</text>`).join('');
 
 /* ---- Position maths ---- */
@@ -70,8 +70,9 @@ const onTilt=e=>{
   if(e.webkitCompassHeading!=null){compass=e.webkitCompassHeading;compassAcc=e.webkitCompassAccuracy}
   if(northFrom==='your fix');
   else if(absolute){north=0;northFrom='compass'}
-  else if(e.webkitCompassHeading!=null&&e.webkitCompassHeading>=0&&!(e.webkitCompassAccuracy<0)&&Math.abs(e.beta)<45&&Math.abs(e.gamma)<30){
-    const n=e.webkitCompassHeading+e.alpha;
+  // While moving, iOS can report travel direction as the compass, so learn north only when nearly still
+  else if(me&&(speed<.7||(north==null&&speed<3))&&e.webkitCompassHeading!=null&&e.webkitCompassHeading>=0&&!(e.webkitCompassAccuracy<0)&&Math.abs(e.beta)<45&&Math.abs(e.gamma)<30){
+    const n=e.webkitCompassHeading+e.alpha;if(northFrom!=='compass')northAt=performance.now();
     north=north==null||northFrom!=='compass'?n:north+wrap(n-north)*.08;northFrom='compass';
   }
   flat=Math.hypot(x,y)<.3;
@@ -81,6 +82,8 @@ const onTilt=e=>{
 const onFix=p=>{
   const c=p.coords;speed=c.speed>0?c.speed:0;course=speed>1&&c.heading!=null&&!Number.isNaN(c.heading)?c.heading:null;
   // Skip a weak reading only while a recent good one exists, so the position never freezes
+  // North learned just before GPS noticed we were in a vehicle can't be trusted
+  if(speed>=3&&northFrom==='compass'&&!absolute&&performance.now()-northAt<20000){north=null;head=null;northFrom=''}
   if(c.accuracy>50&&me&&me.acc<=50&&performance.now()-fixAt<4000)return;
   const n={lat:c.latitude,lon:c.longitude,acc:c.accuracy};
   // Light smoothing; less when the fix is good
@@ -146,8 +149,8 @@ const frame=()=>{
   const ready=me&&north!=null;
   if(ready&&$('msg').textContent==='Finding north…')$('msg').textContent='Ready to hunt.';
   $('rand').disabled=$('here').disabled=$('resume').disabled=!ready;
-  if(!$('s1').hidden)$('info').textContent=!me?'Waiting for GPS…':north==null?(now-tiltAt>2000?'GPS ready, but no motion data. Close this tab, reopen the link and allow Motion & Orientation.':'GPS ready. Hold the phone flat to find north. Not working? Raise the phone, point it ahead and walk about 15 steps.'):`Ready. North found by ${northFrom}. GPS accuracy about ${Math.round(me.acc)} m.`;
-  if($('s0').hidden)$('diag').textContent=`Motion: ${tiltAt&&now-tiltAt<2000?'on':'none'} · Compass: ${northFrom==='compass'&&compass==null?'on':compass==null?'none':compassAcc<0?'unreliable here':name(compass)+(compassAcc>0?' ±'+Math.round(compassAcc)+'°':'')} · Phone faces: ${head==null?'?':name(head)} · Moving: ${course==null?'too slow to tell':name(course)} · GPS: ${me?'±'+Math.round(me.acc)+' m':'waiting'}`;else $('diag').textContent='';
+  if(!$('s1').hidden)$('info').textContent=!me?'Waiting for GPS…':north==null?(speed>=3?'Moving too fast to trust the compass. Point the phone the way you are moving and tap Fix direction.':now-tiltAt>2000?'GPS ready, but no motion data. Close this tab, reopen the link and allow Motion & Orientation.':'GPS ready. Hold the phone flat to find north. Not working? Raise the phone, point it ahead and walk about 15 steps.'):`Ready. North found by ${northFrom}. GPS accuracy about ${Math.round(me.acc)} m.`;
+  if($('s0').hidden)$('diag').textContent=`Motion: ${tiltAt&&now-tiltAt<2000?'on':'none'} · Compass: ${northFrom==='compass'&&compass==null?'on':compass==null?'none':compassAcc<0?'unreliable here':speed>=.7&&!absolute?name(compass)+' (not used while moving)':name(compass)+(compassAcc>0?' ±'+Math.round(compassAcc)+'°':'')} · Phone faces: ${head==null?'?':name(head)} · Moving: ${course==null?'too slow to tell':name(course)} · GPS: ${me?'±'+Math.round(me.acc)+' m':'waiting'}`;else $('diag').textContent='';
   $('fix').disabled=course==null||rawHead==null;
   let rel=0;
   if(on&&me){
