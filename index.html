@@ -31,7 +31,7 @@ button:disabled{opacity:.45}
 <rect x="-19" y="-36" width="38" height="72" rx="8" fill="#fbeee0"/><rect x="-13" y="-30" width="15" height="17" rx="5" fill="#2a1028"/><circle cx="-6" cy="-25" r="3" fill="#ff6a4d"/>
 <circle id="ring" r="186" fill="none" stroke="#ff6a4d" stroke-width="14" pathLength="100" stroke-dasharray="0 100" transform="rotate(-90)"/>
 </svg>
-<p id="info"></p>
+<p id="info"></p><p id="diag" style="font-size:14px;color:#d9b9c9"></p>
 <div class="row" id="s0"><button id="go" class="hot">Turn on sensors</button></div>
 <div id="s1" hidden>
 <div class="row"><label>Distance <select id="dist"><option value="50">50 m</option><option value="100" selected>100 m</option><option value="200">200 m</option></select></label><button id="rand" class="hot">Hide a random point</button></div>
@@ -46,7 +46,7 @@ const NEAR=12;      // capture distance in metres
 const CLOSE=20;     // inside this, GPS direction is unreliable, so use the "very close" sound
 const CONE=20;      // aim tolerance in degrees
 const wrap=d=>((d+180)%360+360)%360-180;
-let me=null,fixAt=0,target=null,head=null,flat=false,north=null,absolute=false,on=false,held=0,start=0,last=0,nextBeat=0,nextSay=0,peeking=false,ctx,out,lock,watch;
+let me=null,fixAt=0,target=null,head=null,rawHead=null,tiltAt=0,compass=null,compassAcc=null,northFrom='',flat=false,north=null,absolute=false,on=false,held=0,start=0,last=0,nextBeat=0,nextSay=0,peeking=false,ctx,out,lock,watch;
 $('ticks').innerHTML=Array.from({length:36},(_,i)=>`<path d="M0 -172V${i%9?-164:-150}" transform="rotate(${i*10})"/>`).join('');
 
 /* ---- Position maths ---- */
@@ -64,13 +64,16 @@ const onTilt=e=>{
   const a=e.alpha*R,b=e.beta*R,g=(e.gamma||0)*R;
   const x=-(Math.cos(a)*Math.sin(g)+Math.sin(a)*Math.sin(b)*Math.cos(g));
   const y=-(Math.sin(a)*Math.sin(g)-Math.cos(a)*Math.sin(b)*Math.cos(g));
-  if(absolute)north=0;
+  tiltAt=performance.now();
+  if(e.webkitCompassHeading!=null){compass=e.webkitCompassHeading;compassAcc=e.webkitCompassAccuracy}
+  if(absolute){north=0;northFrom='compass'}
   else if(e.webkitCompassHeading!=null&&e.webkitCompassHeading>=0&&!(e.webkitCompassAccuracy<0)&&Math.abs(e.beta)<45&&Math.abs(e.gamma)<30){
     const n=e.webkitCompassHeading+e.alpha;
-    north=north==null?n:north+wrap(n-north)*.08;
+    north=north==null||northFrom!=='compass'?n:north+wrap(n-north)*.08;northFrom='compass';
   }
   flat=Math.hypot(x,y)<.45;
-  if(!flat&&north!=null)head=Math.atan2(x,y)/R+north;
+  rawHead=flat?null:Math.atan2(x,y)/R;
+  if(rawHead!=null&&north!=null)head=rawHead+north;
 };
 const onFix=p=>{
   const c=p.coords;if(c.accuracy>50&&me)return;
@@ -78,6 +81,10 @@ const onFix=p=>{
   // Light smoothing; less when the fix is good
   if(me&&distance(me,n)<30){const k=c.accuracy<10?.7:.45;n.lat=me.lat+(n.lat-me.lat)*k;n.lon=me.lon+(n.lon-me.lon)*k}
   me=n;fixAt=performance.now();
+  // No compass? Learn north from walking: GPS gives the direction of travel, the phone points ahead
+  if(northFrom!=='compass'&&rawHead!=null&&c.heading!=null&&!Number.isNaN(c.heading)&&c.speed>.8&&c.speed<3){
+    const w=c.heading-rawHead;north=north==null?w:north+wrap(w-north)*.3;northFrom='walking';
+  }
 };
 const onFixError=e=>{if(e.code===1)$('msg').textContent='Location is blocked. Allow it for this site in Safari settings, then reload.'};
 
@@ -114,7 +121,7 @@ $('go').onclick=async()=>{
   try{const D=window.DeviceOrientationEvent;if(D?.requestPermission&&await D.requestPermission()!=='granted'){$('msg').textContent='Motion access was refused. Close this tab, reopen the page and allow it.';return}}catch{$('msg').textContent='Motion access is not available here. Open the page directly in Safari.';return}
   addEventListener('deviceorientationabsolute',onTilt);addEventListener('deviceorientation',onTilt);
   if(watch==null)watch=navigator.geolocation.watchPosition(onFix,onFixError,{enableHighAccuracy:true,maximumAge:0,timeout:20000});
-  $('msg').textContent='Hold the phone flat for a few seconds to find north.';show(1);
+  $('msg').textContent='Finding north…';show(1);
 };
 $('rand').onclick=()=>{const m=+$('dist').value;begin(offset(me,Math.random()*360,m*(.75+Math.random()*.25)))};
 $('here').onclick=()=>{store({lat:me.lat,lon:me.lon});show(1);$('msg').textContent='Hidden here. Walk away, or hand over the phone, then tap Resume last hunt.'};
@@ -129,7 +136,8 @@ const frame=()=>{
   const now=performance.now(),dt=Math.min(.1,(now-last)/1000);last=now;
   const ready=me&&north!=null;
   $('rand').disabled=$('here').disabled=$('resume').disabled=!ready;
-  if(!$('s1').hidden)$('info').textContent=!me?'Waiting for GPS…':north==null?'GPS ready. Hold the phone flat to find north…':`Ready. GPS accuracy about ${Math.round(me.acc)} m.`;
+  if(!$('s1').hidden)$('info').textContent=!me?'Waiting for GPS…':north==null?(now-tiltAt>2000?'GPS ready, but no motion data. Close this tab, reopen the link and allow Motion & Orientation.':'GPS ready. Hold the phone flat to find north. Not working? Raise the phone, point it ahead and walk about 15 steps.'):`Ready. North found by ${northFrom}. GPS accuracy about ${Math.round(me.acc)} m.`;
+  if(!$('s1').hidden)$('diag').textContent=`Motion: ${tiltAt&&now-tiltAt<2000?'on':'none'} · Compass: ${northFrom==='compass'&&compass==null?'on':compass==null?'none':compassAcc<0?'unreliable here':Math.round(compass)+'°'} · GPS: ${me?'±'+Math.round(me.acc)+' m':'waiting'}`;else $('diag').textContent='';
   let rel=0;
   if(on&&me){
     const d=distance(me,target),stale=now-fixAt>15000,close=d<CLOSE;
