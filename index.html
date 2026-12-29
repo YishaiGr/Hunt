@@ -38,6 +38,7 @@ button:disabled{opacity:.45}
 <div class="row"><button id="here">Hide it where I'm standing</button><button id="resume" hidden>Resume last hunt</button></div>
 </div>
 <div class="row" id="s2" hidden><button id="peek">Hold to peek</button><button id="voice" aria-pressed="true">Voice hints</button><button id="end">End hunt</button></div>
+<div class="row" id="s3" hidden><button id="fix">Fix direction: phone points the way I'm moving</button><button id="unfix" hidden>Use compass again</button></div>
 <p id="note">Play in an open park, away from roads and water. Look up while you walk. A random point can land somewhere you can't reach: peek to check, and end the hunt if so. Your location stays on this phone.</p>
 <script>{
 const $=i=>document.getElementById(i),R=Math.PI/180;
@@ -46,7 +47,7 @@ const NEAR=12;      // capture distance in metres
 const CLOSE=20;     // inside this, GPS direction is unreliable, so use the "very close" sound
 const CONE=20;      // aim tolerance in degrees
 const wrap=d=>((d+180)%360+360)%360-180;
-let me=null,speed=0,fixAt=0,target=null,head=null,rawHead=null,tiltAt=0,compass=null,compassAcc=null,northFrom='',flat=false,north=null,absolute=false,on=false,held=0,start=0,last=0,nextBeat=0,nextSay=0,peeking=false,ctx,out,lock,watch;
+let me=null,speed=0,course=null,fixAt=0,target=null,head=null,rawHead=null,tiltAt=0,compass=null,compassAcc=null,northFrom='',flat=false,north=null,absolute=false,on=false,held=0,start=0,last=0,nextBeat=0,nextSay=0,peeking=false,ctx,out,lock,watch;
 $('ticks').innerHTML=Array.from({length:36},(_,i)=>`<path d="M0 -172V${i%9?-164:-150}" transform="rotate(${i*10})"/>`).join('')+['N','E','S','W'].map((t,i)=>`<text transform="rotate(${i*90})" y="-108" text-anchor="middle" stroke="none" fill="${i?'#d9b9c9':'#ff6a4d'}" font-size="26" font-weight="700">${t}</text>`).join('');
 
 /* ---- Position maths ---- */
@@ -62,21 +63,23 @@ const onTilt=e=>{
   if(e.type==='deviceorientationabsolute'||e.absolute)absolute=true;
   else if(absolute)return;
   const a=e.alpha*R,b=e.beta*R,g=(e.gamma||0)*R;
-  const x=-(Math.cos(a)*Math.sin(g)+Math.sin(a)*Math.sin(b)*Math.cos(g));
-  const y=-(Math.sin(a)*Math.sin(g)-Math.cos(a)*Math.sin(b)*Math.cos(g));
+  // Back of the phone plus its top edge: both face forward, so this holds from flat to upright
+  const x=-(Math.cos(a)*Math.sin(g)+Math.sin(a)*Math.sin(b)*Math.cos(g))-Math.sin(a)*Math.cos(b);
+  const y=-(Math.sin(a)*Math.sin(g)-Math.cos(a)*Math.sin(b)*Math.cos(g))+Math.cos(a)*Math.cos(b);
   tiltAt=performance.now();
   if(e.webkitCompassHeading!=null){compass=e.webkitCompassHeading;compassAcc=e.webkitCompassAccuracy}
-  if(absolute){north=0;northFrom='compass'}
+  if(northFrom==='your fix');
+  else if(absolute){north=0;northFrom='compass'}
   else if(e.webkitCompassHeading!=null&&e.webkitCompassHeading>=0&&!(e.webkitCompassAccuracy<0)&&Math.abs(e.beta)<45&&Math.abs(e.gamma)<30){
     const n=e.webkitCompassHeading+e.alpha;
     north=north==null||northFrom!=='compass'?n:north+wrap(n-north)*.08;northFrom='compass';
   }
-  flat=Math.hypot(x,y)<.45;
+  flat=Math.hypot(x,y)<.3;
   rawHead=flat?null:Math.atan2(x,y)/R;
   if(rawHead!=null&&north!=null)head=rawHead+north;
 };
 const onFix=p=>{
-  const c=p.coords;speed=c.speed>0?c.speed:0;
+  const c=p.coords;speed=c.speed>0?c.speed:0;course=speed>1&&c.heading!=null&&!Number.isNaN(c.heading)?c.heading:null;
   // Skip a weak reading only while a recent good one exists, so the position never freezes
   if(c.accuracy>50&&me&&me.acc<=50&&performance.now()-fixAt<4000)return;
   const n={lat:c.latitude,lon:c.longitude,acc:c.accuracy};
@@ -84,11 +87,13 @@ const onFix=p=>{
   if(me&&distance(me,n)<30){const k=c.accuracy<10?.7:.45;n.lat=me.lat+(n.lat-me.lat)*k;n.lon=me.lon+(n.lon-me.lon)*k}
   me=n;fixAt=performance.now();
   // No compass? Learn north from walking: GPS gives the direction of travel, the phone points ahead
-  if(northFrom!=='compass'&&rawHead!=null&&c.heading!=null&&!Number.isNaN(c.heading)&&c.speed>.8&&c.speed<3){
+  if(northFrom!=='compass'&&northFrom!=='your fix'&&rawHead!=null&&c.heading!=null&&!Number.isNaN(c.heading)&&c.speed>.8&&c.speed<3){
     const w=c.heading-rawHead;north=north==null?w:north+wrap(w-north)*.3;northFrom='walking';
   }
 };
 const onFixError=e=>{if(e.code===1)$('msg').textContent='Location is blocked. Allow it for this site in Safari settings, then reload.'};
+
+const name=d=>['N','NE','E','SE','S','SW','W','NW'][Math.round(((d%360)+360)%360/45)%8]+' '+Math.round(((d%360)+360)%360)%360+'°';
 
 /* ---- Sound ---- */
 const tone=(f0,f1,at,len,vol,type,to)=>{const o=ctx.createOscillator(),g=ctx.createGain();o.type=type;o.frequency.setValueAtTime(f0,at);o.frequency.exponentialRampToValueAtTime(f1,at+len);g.gain.setValueAtTime(.0001,at);g.gain.exponentialRampToValueAtTime(vol,at+.012);g.gain.exponentialRampToValueAtTime(.0001,at+len);o.connect(g).connect(to);o.start(at);o.stop(at+len+.02)};
@@ -111,7 +116,7 @@ const hint=(rel,d)=>{
 const stay=async()=>{try{lock=await navigator.wakeLock?.request('screen')}catch{}};
 const store=v=>{try{v?localStorage.setItem('hunt',JSON.stringify(v)):localStorage.removeItem('hunt')}catch{}};
 const saved=()=>{try{const t=JSON.parse(localStorage.getItem('hunt'));return Number.isFinite(t?.lat)&&Number.isFinite(t?.lon)?t:null}catch{return null}};
-const show=n=>{['s0','s1','s2'].forEach((s,i)=>$(s).hidden=i!==n);if(n===1)$('resume').hidden=!saved()};
+const show=n=>{['s0','s1','s2'].forEach((s,i)=>$(s).hidden=i!==n);$('s3').hidden=n===0;if(n===1)$('resume').hidden=!saved()};
 const begin=t=>{target=t;store(t);on=true;held=0;start=last=performance.now();nextBeat=0;nextSay=start+4000;show(2);stay()};
 const finish=t=>{on=false;held=0;peeking=false;show(1);$('msg').textContent=t;lock?.release?.().catch(()=>{})};
 
@@ -128,6 +133,8 @@ $('go').onclick=async()=>{
 $('rand').onclick=()=>{const m=+$('dist').value;begin(offset(me,Math.random()*360,m*(.75+Math.random()*.25)))};
 $('here').onclick=()=>{store({lat:me.lat,lon:me.lon});show(1);$('msg').textContent='Hidden here. Walk away, or hand over the phone, then tap Resume last hunt.'};
 $('resume').onclick=()=>{const t=saved();if(t)begin(t)};
+$('fix').onclick=()=>{north=course-rawHead;head=course;northFrom='your fix';$('unfix').hidden=false};
+$('unfix').onclick=()=>{northFrom='';$('unfix').hidden=true};
 $('end').onclick=()=>finish('Hunt ended.');
 $('voice').onclick=()=>$('voice').setAttribute('aria-pressed',$('voice').getAttribute('aria-pressed')!=='true');
 $('peek').onpointerdown=()=>peeking=true;for(const e of['pointerup','pointerleave','pointercancel','blur','keyup'])$('peek').addEventListener(e,()=>peeking=false);
@@ -140,7 +147,8 @@ const frame=()=>{
   if(ready&&$('msg').textContent==='Finding north…')$('msg').textContent='Ready to hunt.';
   $('rand').disabled=$('here').disabled=$('resume').disabled=!ready;
   if(!$('s1').hidden)$('info').textContent=!me?'Waiting for GPS…':north==null?(now-tiltAt>2000?'GPS ready, but no motion data. Close this tab, reopen the link and allow Motion & Orientation.':'GPS ready. Hold the phone flat to find north. Not working? Raise the phone, point it ahead and walk about 15 steps.'):`Ready. North found by ${northFrom}. GPS accuracy about ${Math.round(me.acc)} m.`;
-  if(!$('s1').hidden)$('diag').textContent=`Motion: ${tiltAt&&now-tiltAt<2000?'on':'none'} · Compass: ${northFrom==='compass'&&compass==null?'on':compass==null?'none':compassAcc<0?'unreliable here':Math.round(compass)+'°'} · GPS: ${me?'±'+Math.round(me.acc)+' m':'waiting'}`;else $('diag').textContent='';
+  if($('s0').hidden)$('diag').textContent=`Motion: ${tiltAt&&now-tiltAt<2000?'on':'none'} · Compass: ${northFrom==='compass'&&compass==null?'on':compass==null?'none':compassAcc<0?'unreliable here':name(compass)+(compassAcc>0?' ±'+Math.round(compassAcc)+'°':'')} · Phone faces: ${head==null?'?':name(head)} · Moving: ${course==null?'too slow to tell':name(course)} · GPS: ${me?'±'+Math.round(me.acc)+' m':'waiting'}`;else $('diag').textContent='';
+  $('fix').disabled=course==null||rawHead==null;
   let rel=0;
   if(on&&me){
     const d=distance(me,target),stale=now-fixAt>15000,close=d<CLOSE;
