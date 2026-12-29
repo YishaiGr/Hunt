@@ -46,8 +46,8 @@ const NEAR=12;      // capture distance in metres
 const CLOSE=20;     // inside this, GPS direction is unreliable, so use the "very close" sound
 const CONE=20;      // aim tolerance in degrees
 const wrap=d=>((d+180)%360+360)%360-180;
-let me=null,fixAt=0,target=null,head=null,rawHead=null,tiltAt=0,compass=null,compassAcc=null,northFrom='',flat=false,north=null,absolute=false,on=false,held=0,start=0,last=0,nextBeat=0,nextSay=0,peeking=false,ctx,out,lock,watch;
-$('ticks').innerHTML=Array.from({length:36},(_,i)=>`<path d="M0 -172V${i%9?-164:-150}" transform="rotate(${i*10})"/>`).join('');
+let me=null,speed=0,fixAt=0,target=null,head=null,rawHead=null,tiltAt=0,compass=null,compassAcc=null,northFrom='',flat=false,north=null,absolute=false,on=false,held=0,start=0,last=0,nextBeat=0,nextSay=0,peeking=false,ctx,out,lock,watch;
+$('ticks').innerHTML=Array.from({length:36},(_,i)=>`<path d="M0 -172V${i%9?-164:-150}" transform="rotate(${i*10})"/>`).join('')+['N','E','S','W'].map((t,i)=>`<text transform="rotate(${i*90})" y="-108" text-anchor="middle" stroke="none" fill="${i?'#d9b9c9':'#ff6a4d'}" font-size="26" font-weight="700">${t}</text>`).join('');
 
 /* ---- Position maths ---- */
 const distance=(a,b)=>{const x=(b.lon-a.lon)*R*Math.cos((a.lat+b.lat)/2*R),y=(b.lat-a.lat)*R;return Math.hypot(x,y)*6371000};
@@ -76,7 +76,9 @@ const onTilt=e=>{
   if(rawHead!=null&&north!=null)head=rawHead+north;
 };
 const onFix=p=>{
-  const c=p.coords;if(c.accuracy>50&&me)return;
+  const c=p.coords;speed=c.speed>0?c.speed:0;
+  // Skip a weak reading only while a recent good one exists, so the position never freezes
+  if(c.accuracy>50&&me&&me.acc<=50&&performance.now()-fixAt<4000)return;
   const n={lat:c.latitude,lon:c.longitude,acc:c.accuracy};
   // Light smoothing; less when the fix is good
   if(me&&distance(me,n)<30){const k=c.accuracy<10?.7:.45;n.lat=me.lat+(n.lat-me.lat)*k;n.lon=me.lon+(n.lon-me.lon)*k}
@@ -135,6 +137,7 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden&&on){ctx?.
 const frame=()=>{
   const now=performance.now(),dt=Math.min(.1,(now-last)/1000);last=now;
   const ready=me&&north!=null;
+  if(ready&&$('msg').textContent==='Finding north…')$('msg').textContent='Ready to hunt.';
   $('rand').disabled=$('here').disabled=$('resume').disabled=!ready;
   if(!$('s1').hidden)$('info').textContent=!me?'Waiting for GPS…':north==null?(now-tiltAt>2000?'GPS ready, but no motion data. Close this tab, reopen the link and allow Motion & Orientation.':'GPS ready. Hold the phone flat to find north. Not working? Raise the phone, point it ahead and walk about 15 steps.'):`Ready. North found by ${northFrom}. GPS accuracy about ${Math.round(me.acc)} m.`;
   if(!$('s1').hidden)$('diag').textContent=`Motion: ${tiltAt&&now-tiltAt<2000?'on':'none'} · Compass: ${northFrom==='compass'&&compass==null?'on':compass==null?'none':compassAcc<0?'unreliable here':Math.round(compass)+'°'} · GPS: ${me?'±'+Math.round(me.acc)+' m':'waiting'}`;else $('diag').textContent='';
@@ -143,13 +146,13 @@ const frame=()=>{
     const d=distance(me,target),stale=now-fixAt>15000,close=d<CLOSE;
     rel=head==null?0:wrap(bearing(me,target)-head);
     const a=Math.abs(rel),aim=head!=null&&!flat,clear=close?1:aim?1-a/180:.15;
-    held=d<NEAR&&!stale?held+dt:Math.max(0,held-dt);
-    $('msg').textContent=stale?'GPS signal lost. Move into the open.':held>0&&d<NEAR?'Found it! Stay here…':close?'Very close. Look around.':!aim?'Raise the phone, like taking a photo.':a<CONE?'That way. Walk.':'Listen and turn.';
+    held=d<NEAR&&!stale&&me.acc<=30?held+dt:Math.max(0,held-dt);
+    $('msg').textContent=stale?'GPS signal lost. Move into the open.':speed>7?'Moving too fast. This hunt is for walking.':me.acc>30?`GPS is weak (±${Math.round(me.acc)} m). Move into the open.`:held>0&&d<NEAR?'Found it! Stay here…':close?'Very close. Look around.':!aim?'Raise the phone, like taking a photo.':a<CONE?'That way. Walk.':'Listen and turn.';
     if(!stale){
       if(now>=nextBeat){beat(rel,clear,close);nextBeat=now+(close?380:Math.min(1300,480+d*5))}
       if(now>=nextSay&&(aim||close)){say(hint(rel,d));nextSay=now+8000}
     }
-    $('info').textContent=`${Math.floor((now-start)/1000)} s`+(peeking?` · ${Math.round(d)} m away · GPS ±${Math.round(me.acc)} m`:'');
+    $('info').textContent=`${Math.floor((now-start)/1000)} s`+(peeking?` · ${Math.round(d)} m away · GPS ±${Math.round(me.acc)} m, ${Math.round((now-fixAt)/1000)} s ago · facing ${head==null?'?':Math.round((head%360+360)%360)}°`:'');
     if(held>=HOLD){
       [523,659,784,1047].forEach((f,i)=>tone(f,f*1.001,ctx.currentTime+i*.12,.4,.45,'triangle',out));
       const s=Math.round((now-start)/1000);store(null);finish(`Captured in ${Math.floor(s/60)} min ${s%60} s!`);say('Captured');
