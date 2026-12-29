@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Heartbeat hunt: park</title>
+<style>
+*{box-sizing:border-box;min-width:0}
+body{color-scheme:dark;margin:0;background:#2a1028;color:#fbeee0;font:17px/1.5 system-ui,sans-serif;overflow-x:clip}
+main{max-width:560px;margin:auto;padding:20px 16px 40px;text-align:center}
+h1{font-size:32px;line-height:1.05;margin:0 0 8px}
+p{margin:0 0 12px}
+#msg{font-size:20px;font-weight:600;min-height:3em}
+button,select{font:inherit;color:inherit;min-height:48px;border-radius:24px;border:2px solid #d9b9c9;background:#2a1028;padding:8px 18px}
+button:focus-visible,select:focus-visible{outline:3px solid #fbeee0;outline-offset:3px}
+button:disabled{opacity:.45}
+.hot{background:#ff6a4d;border-color:#ff6a4d;color:#2a0a10;font-weight:700}
+[aria-pressed=true]{background:#fbeee0;color:#2a1028}
+.row{display:flex;flex-wrap:wrap;gap:10px;justify-content:center;margin:12px 0}
+#dial{display:block;width:min(100%,360px);margin:0 auto 10px}
+#info,#note{color:#d9b9c9;font-size:15px}
+#peek{user-select:none;-webkit-user-select:none;touch-action:none}
+[hidden]{display:none!important}
+</style></head><body><main>
+<h1>Heartbeat hunt</h1>
+<p id="msg" role="status">Find a hidden point in the park by sound.</p>
+<svg id="dial" viewBox="-200 -200 400 400" role="img" aria-label="Scanner">
+<circle r="196" fill="#1b0819"/><g fill="none" stroke="#5b2b53" stroke-width="2"><circle r="145"/><circle r="95"/></g>
+<g id="ticks" stroke="#d9b9c9" stroke-width="3" stroke-linecap="round"></g>
+<path d="M0 0L-60 -174A184 184 0 0 1 60 -174Z" fill="#fbeee0" opacity=".16"/>
+<circle id="pulse" r="40" fill="#ff6a4d" opacity=".2"/>
+<circle id="target" cy="-145" r="17" fill="#ff6a4d" display="none"/>
+<rect x="-19" y="-36" width="38" height="72" rx="8" fill="#fbeee0"/><rect x="-13" y="-30" width="15" height="17" rx="5" fill="#2a1028"/><circle cx="-6" cy="-25" r="3" fill="#ff6a4d"/>
+<circle id="ring" r="186" fill="none" stroke="#ff6a4d" stroke-width="14" pathLength="100" stroke-dasharray="0 100" transform="rotate(-90)"/>
+</svg>
+<p id="info"></p>
+<div class="row" id="s0"><button id="go" class="hot">Turn on sensors</button></div>
+<div id="s1" hidden>
+<div class="row"><label>Distance <select id="dist"><option value="50">50 m</option><option value="100" selected>100 m</option><option value="200">200 m</option></select></label><button id="rand" class="hot">Hide a random point</button></div>
+<div class="row"><button id="here">Hide it where I'm standing</button><button id="resume" hidden>Resume last hunt</button></div>
+</div>
+<div class="row" id="s2" hidden><button id="peek">Hold to peek</button><button id="voice" aria-pressed="true">Voice hints</button><button id="end">End hunt</button></div>
+<p id="note">Play in an open park, away from roads and water. Look up while you walk. A random point can land somewhere you can't reach: peek to check, and end the hunt if so. Your location stays on this phone.</p>
+<script>{
+const $=i=>document.getElementById(i),R=Math.PI/180;
+const HOLD=5;       // seconds needed for a capture
+const NEAR=12;      // capture distance in metres
+const CLOSE=20;     // inside this, GPS direction is unreliable, so use the "very close" sound
+const CONE=20;      // aim tolerance in degrees
+const wrap=d=>((d+180)%360+360)%360-180;
+let me=null,fixAt=0,target=null,head=null,flat=false,north=null,absolute=false,on=false,held=0,start=0,last=0,nextBeat=0,nextSay=0,peeking=false,ctx,out,lock,watch;
+$('ticks').innerHTML=Array.from({length:36},(_,i)=>`<path d="M0 -172V${i%9?-164:-150}" transform="rotate(${i*10})"/>`).join('');
+
+/* ---- Position maths ---- */
+const distance=(a,b)=>{const x=(b.lon-a.lon)*R*Math.cos((a.lat+b.lat)/2*R),y=(b.lat-a.lat)*R;return Math.hypot(x,y)*6371000};
+const bearing=(a,b)=>Math.atan2((b.lon-a.lon)*Math.cos((a.lat+b.lat)/2*R),b.lat-a.lat)/R;
+const offset=(p,deg,m)=>({lat:p.lat+m*Math.cos(deg*R)/111195,lon:p.lon+m*Math.sin(deg*R)/(111195*Math.cos(p.lat*R))});
+
+/* ---- Direction: where the BACK of the phone points ----
+   The motion angles are smooth but on iPhone don't know north. The compass does, and is
+   dependable when the phone lies fairly flat. So north is learned while flat and kept when raised. */
+const onTilt=e=>{
+  if(e.alpha==null||e.beta==null)return;
+  if(e.type==='deviceorientationabsolute'||e.absolute)absolute=true;
+  else if(absolute)return;
+  const a=e.alpha*R,b=e.beta*R,g=(e.gamma||0)*R;
+  const x=-(Math.cos(a)*Math.sin(g)+Math.sin(a)*Math.sin(b)*Math.cos(g));
+  const y=-(Math.sin(a)*Math.sin(g)-Math.cos(a)*Math.sin(b)*Math.cos(g));
+  if(absolute)north=0;
+  else if(e.webkitCompassHeading!=null&&e.webkitCompassHeading>=0&&!(e.webkitCompassAccuracy<0)&&Math.abs(e.beta)<45&&Math.abs(e.gamma)<30){
+    const n=e.webkitCompassHeading+e.alpha;
+    north=north==null?n:north+wrap(n-north)*.08;
+  }
+  flat=Math.hypot(x,y)<.45;
+  if(!flat&&north!=null)head=Math.atan2(x,y)/R+north;
+};
+const onFix=p=>{
+  const c=p.coords;if(c.accuracy>50&&me)return;
+  const n={lat:c.latitude,lon:c.longitude,acc:c.accuracy};
+  // Light smoothing; less when the fix is good
+  if(me&&distance(me,n)<30){const k=c.accuracy<10?.7:.45;n.lat=me.lat+(n.lat-me.lat)*k;n.lon=me.lon+(n.lon-me.lon)*k}
+  me=n;fixAt=performance.now();
+};
+const onFixError=e=>{if(e.code===1)$('msg').textContent='Location is blocked. Allow it for this site in Safari settings, then reload.'};
+
+/* ---- Sound ---- */
+const tone=(f0,f1,at,len,vol,type,to)=>{const o=ctx.createOscillator(),g=ctx.createGain();o.type=type;o.frequency.setValueAtTime(f0,at);o.frequency.exponentialRampToValueAtTime(f1,at+len);g.gain.setValueAtTime(.0001,at);g.gain.exponentialRampToValueAtTime(vol,at+.012);g.gain.exponentialRampToValueAtTime(.0001,at+len);o.connect(g).connect(to);o.start(at);o.stop(at+len+.02)};
+const beat=(rel,clear,close)=>{
+  const f=ctx.createBiquadFilter(),p=ctx.createStereoPanner(),g=ctx.createGain(),n=ctx.currentTime+.02;
+  f.type='lowpass';f.frequency.value=180*Math.pow(28,clear*clear);p.pan.value=close?0:Math.sin(rel*R)*.95;g.gain.value=.3+.7*clear*clear;
+  f.connect(p).connect(g).connect(out);
+  for(const d of[0,.17]){tone(150,55,n+d,.16,.8,'sine',f);tone(520,170,n+d,.07,.35,'triangle',f)}
+  if(close)tone(700+held*110,720+held*110,n,.2,.25,'sine',g);
+  $('pulse').animate?.([{r:'44px',opacity:.9},{r:`${60+clear*70}px`,opacity:0}],{duration:380});
+};
+const say=t=>{if($('voice').getAttribute('aria-pressed')!=='true'||!window.speechSynthesis)return;try{speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(t);u.lang='en-US';speechSynthesis.speak(u)}catch{}};
+const hint=(rel,d)=>{
+  if(d<CLOSE)return'Very close. Look around.';
+  const a=Math.abs(rel),s=rel>0?'right':'left';
+  return(d<50?'Near. ':d<100?'Warm. ':'Far. ')+(a<CONE?'Straight ahead':a<50?`Slightly ${s}`:a<130?`To your ${s}`:'Behind you');
+};
+
+/* ---- Game ---- */
+const stay=async()=>{try{lock=await navigator.wakeLock?.request('screen')}catch{}};
+const store=v=>{try{v?localStorage.setItem('hunt',JSON.stringify(v)):localStorage.removeItem('hunt')}catch{}};
+const saved=()=>{try{const t=JSON.parse(localStorage.getItem('hunt'));return Number.isFinite(t?.lat)&&Number.isFinite(t?.lon)?t:null}catch{return null}};
+const show=n=>{['s0','s1','s2'].forEach((s,i)=>$(s).hidden=i!==n);if(n===1)$('resume').hidden=!saved()};
+const begin=t=>{target=t;store(t);on=true;held=0;start=last=performance.now();nextBeat=0;nextSay=start+4000;show(2);stay()};
+const finish=t=>{on=false;held=0;peeking=false;show(1);$('msg').textContent=t;lock?.release?.().catch(()=>{})};
+
+$('go').onclick=async()=>{
+  // Sound, speech and motion permission must all begin inside the tap
+  ctx=ctx||new(window.AudioContext||window.webkitAudioContext)();out=out||ctx.createDynamicsCompressor();out.connect(ctx.destination);
+  ctx.resume();say('Sensors on');
+  if(!window.isSecureContext||!navigator.geolocation){$('msg').textContent='Location needs a web address that starts with https.';return}
+  try{const D=window.DeviceOrientationEvent;if(D?.requestPermission&&await D.requestPermission()!=='granted'){$('msg').textContent='Motion access was refused. Close this tab, reopen the page and allow it.';return}}catch{$('msg').textContent='Motion access is not available here. Open the page directly in Safari.';return}
+  addEventListener('deviceorientationabsolute',onTilt);addEventListener('deviceorientation',onTilt);
+  if(watch==null)watch=navigator.geolocation.watchPosition(onFix,onFixError,{enableHighAccuracy:true,maximumAge:0,timeout:20000});
+  $('msg').textContent='Hold the phone flat for a few seconds to find north.';show(1);
+};
+$('rand').onclick=()=>{const m=+$('dist').value;begin(offset(me,Math.random()*360,m*(.75+Math.random()*.25)))};
+$('here').onclick=()=>{store({lat:me.lat,lon:me.lon});show(1);$('msg').textContent='Hidden here. Walk away, or hand over the phone, then tap Resume last hunt.'};
+$('resume').onclick=()=>{const t=saved();if(t)begin(t)};
+$('end').onclick=()=>finish('Hunt ended.');
+$('voice').onclick=()=>$('voice').setAttribute('aria-pressed',$('voice').getAttribute('aria-pressed')!=='true');
+$('peek').onpointerdown=()=>peeking=true;for(const e of['pointerup','pointerleave','pointercancel','blur','keyup'])$('peek').addEventListener(e,()=>peeking=false);
+$('peek').addEventListener('keydown',e=>{if(e.key===' '||e.key==='Enter')peeking=true});$('peek').oncontextmenu=e=>e.preventDefault();
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&on){ctx?.resume();stay();last=performance.now()}});
+
+const frame=()=>{
+  const now=performance.now(),dt=Math.min(.1,(now-last)/1000);last=now;
+  const ready=me&&north!=null;
+  $('rand').disabled=$('here').disabled=$('resume').disabled=!ready;
+  if(!$('s1').hidden)$('info').textContent=!me?'Waiting for GPS…':north==null?'GPS ready. Hold the phone flat to find north…':`Ready. GPS accuracy about ${Math.round(me.acc)} m.`;
+  let rel=0;
+  if(on&&me){
+    const d=distance(me,target),stale=now-fixAt>15000,close=d<CLOSE;
+    rel=head==null?0:wrap(bearing(me,target)-head);
+    const a=Math.abs(rel),aim=head!=null&&!flat,clear=close?1:aim?1-a/180:.15;
+    held=d<NEAR&&!stale?held+dt:Math.max(0,held-dt);
+    $('msg').textContent=stale?'GPS signal lost. Move into the open.':held>0&&d<NEAR?'Found it! Stay here…':close?'Very close. Look around.':!aim?'Raise the phone, like taking a photo.':a<CONE?'That way. Walk.':'Listen and turn.';
+    if(!stale){
+      if(now>=nextBeat){beat(rel,clear,close);nextBeat=now+(close?380:Math.min(1300,480+d*5))}
+      if(now>=nextSay&&(aim||close)){say(hint(rel,d));nextSay=now+8000}
+    }
+    $('info').textContent=`${Math.floor((now-start)/1000)} s`+(peeking?` · ${Math.round(d)} m away · GPS ±${Math.round(me.acc)} m`:'');
+    if(held>=HOLD){
+      [523,659,784,1047].forEach((f,i)=>tone(f,f*1.001,ctx.currentTime+i*.12,.4,.45,'triangle',out));
+      const s=Math.round((now-start)/1000);store(null);finish(`Captured in ${Math.floor(s/60)} min ${s%60} s!`);say('Captured');
+    }
+  }
+  $('ring').setAttribute('stroke-dasharray',`${Math.min(100,held/HOLD*100)} 100`);
+  $('ticks').setAttribute('transform',`rotate(${-(head||0)})`);
+  $('target').setAttribute('transform',`rotate(${rel})`);
+  peeking&&on?$('target').removeAttribute('display'):$('target').setAttribute('display','none');
+  requestAnimationFrame(frame);
+};
+requestAnimationFrame(frame);
+}</script></main></body></html>
