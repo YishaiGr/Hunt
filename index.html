@@ -39,6 +39,7 @@ button:disabled{opacity:.45}
 </div>
 <div class="row" id="s2" hidden><button id="peek">Hold to peek</button><button id="voice" aria-pressed="true">Voice hints</button><button id="end">End hunt</button></div>
 <div class="row" id="s3" hidden><button id="fix">Fix direction: phone points the way I'm moving</button><button id="unfix" hidden>Use compass again</button></div>
+<div class="row" id="s4" hidden><button id="test">Test heartbeat</button></div>
 <p id="note">Play in an open park, away from roads and water. Look up while you walk. A random point can land somewhere you can't reach: peek to check, and end the hunt if so. Your location stays on this phone.</p>
 <script>{
 const $=i=>document.getElementById(i),R=Math.PI/180;
@@ -100,11 +101,14 @@ const name=d=>['N','NE','E','SE','S','SW','W','NW'][Math.round(((d%360)+360)%360
 
 /* ---- Sound ---- */
 const tone=(f0,f1,at,len,vol,type,to)=>{const o=ctx.createOscillator(),g=ctx.createGain();o.type=type;o.frequency.setValueAtTime(f0,at);o.frequency.exponentialRampToValueAtTime(f1,at+len);g.gain.setValueAtTime(.0001,at);g.gain.exponentialRampToValueAtTime(vol,at+.012);g.gain.exponentialRampToValueAtTime(.0001,at+len);o.connect(g).connect(to);o.start(at);o.stop(at+len+.02)};
+// Speech or a call can pause page audio on iPhone, so restart it whenever needed
+const wake=()=>{if(ctx&&ctx.state!=='running')ctx.resume().catch(()=>{})};
 const beat=(rel,clear,close)=>{
+  wake();
   const f=ctx.createBiquadFilter(),p=ctx.createStereoPanner(),g=ctx.createGain(),n=ctx.currentTime+.02;
-  f.type='lowpass';f.frequency.value=180*Math.pow(28,clear*clear);p.pan.value=close?0:Math.sin(rel*R)*.95;g.gain.value=.3+.7*clear*clear;
+  f.type='lowpass';f.frequency.value=420*Math.pow(12,clear*clear);p.pan.value=close?0:Math.sin(rel*R)*.95;g.gain.value=.5+.5*clear*clear;
   f.connect(p).connect(g).connect(out);
-  for(const d of[0,.17]){tone(150,55,n+d,.16,.8,'sine',f);tone(520,170,n+d,.07,.35,'triangle',f)}
+  for(const d of[0,.17]){tone(150,55,n+d,.16,.8,'sine',f);tone(620,240,n+d,.11,.75,'triangle',f)}
   if(close)tone(700+held*110,720+held*110,n,.2,.25,'sine',g);
   $('pulse').animate?.([{r:'44px',opacity:.9},{r:`${60+clear*70}px`,opacity:0}],{duration:380});
 };
@@ -119,14 +123,15 @@ const hint=(rel,d)=>{
 const stay=async()=>{try{lock=await navigator.wakeLock?.request('screen')}catch{}};
 const store=v=>{try{v?localStorage.setItem('hunt',JSON.stringify(v)):localStorage.removeItem('hunt')}catch{}};
 const saved=()=>{try{const t=JSON.parse(localStorage.getItem('hunt'));return Number.isFinite(t?.lat)&&Number.isFinite(t?.lon)?t:null}catch{return null}};
-const show=n=>{['s0','s1','s2'].forEach((s,i)=>$(s).hidden=i!==n);$('s3').hidden=n===0;if(n===1)$('resume').hidden=!saved()};
+const show=n=>{['s0','s1','s2'].forEach((s,i)=>$(s).hidden=i!==n);$('s3').hidden=$('s4').hidden=n===0;if(n===1)$('resume').hidden=!saved()};
 const begin=t=>{target=t;store(t);on=true;held=0;start=last=performance.now();nextBeat=0;nextSay=start+4000;show(2);stay()};
 const finish=t=>{on=false;held=0;peeking=false;show(1);$('msg').textContent=t;lock?.release?.().catch(()=>{})};
 
 $('go').onclick=async()=>{
   // Sound, speech and motion permission must all begin inside the tap
+  try{if(navigator.audioSession)navigator.audioSession.type='playback'}catch{} // play even in Silent Mode, where Safari supports it
   ctx=ctx||new(window.AudioContext||window.webkitAudioContext)();out=out||ctx.createDynamicsCompressor();out.connect(ctx.destination);
-  ctx.resume();say('Sensors on');
+  wake();beat(0,1,false);setTimeout(()=>say('Sensors on'),900);
   if(!window.isSecureContext||!navigator.geolocation){$('msg').textContent='Location needs a web address that starts with https.';return}
   try{const D=window.DeviceOrientationEvent;if(D?.requestPermission&&await D.requestPermission()!=='granted'){$('msg').textContent='Motion access was refused. Close this tab, reopen the page and allow it.';return}}catch{$('msg').textContent='Motion access is not available here. Open the page directly in Safari.';return}
   addEventListener('deviceorientationabsolute',onTilt);addEventListener('deviceorientation',onTilt);
@@ -138,10 +143,12 @@ $('here').onclick=()=>{store({lat:me.lat,lon:me.lon});show(1);$('msg').textConte
 $('resume').onclick=()=>{const t=saved();if(t)begin(t)};
 $('fix').onclick=()=>{north=course-rawHead;head=course;northFrom='your fix';$('unfix').hidden=false};
 $('unfix').onclick=()=>{northFrom='';$('unfix').hidden=true};
+$('test').onclick=()=>{wake();[0,800,1600].forEach((t,i)=>setTimeout(()=>beat(0,i/2,false),t))};
 $('end').onclick=()=>finish('Hunt ended.');
 $('voice').onclick=()=>$('voice').setAttribute('aria-pressed',$('voice').getAttribute('aria-pressed')!=='true');
 $('peek').onpointerdown=()=>peeking=true;for(const e of['pointerup','pointerleave','pointercancel','blur','keyup'])$('peek').addEventListener(e,()=>peeking=false);
 $('peek').addEventListener('keydown',e=>{if(e.key===' '||e.key==='Enter')peeking=true});$('peek').oncontextmenu=e=>e.preventDefault();
+addEventListener('pointerdown',wake);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&on){ctx?.resume();stay();last=performance.now()}});
 
 const frame=()=>{
@@ -150,7 +157,7 @@ const frame=()=>{
   if(ready&&$('msg').textContent==='Finding north…')$('msg').textContent='Ready to hunt.';
   $('rand').disabled=$('here').disabled=$('resume').disabled=!ready;
   if(!$('s1').hidden)$('info').textContent=!me?'Waiting for GPS…':north==null?(speed>=3?'Moving too fast to trust the compass. Point the phone the way you are moving and tap Fix direction.':now-tiltAt>2000?'GPS ready, but no motion data. Close this tab, reopen the link and allow Motion & Orientation.':'GPS ready. Hold the phone flat to find north. Not working? Raise the phone, point it ahead and walk about 15 steps.'):`Ready. North found by ${northFrom}. GPS accuracy about ${Math.round(me.acc)} m.`;
-  if($('s0').hidden)$('diag').textContent=`Motion: ${tiltAt&&now-tiltAt<2000?'on':'none'} · Compass: ${northFrom==='compass'&&compass==null?'on':compass==null?'none':compassAcc<0?'unreliable here':speed>=.7&&!absolute?name(compass)+' (not used while moving)':name(compass)+(compassAcc>0?' ±'+Math.round(compassAcc)+'°':'')} · Phone faces: ${head==null?'?':name(head)} · Moving: ${course==null?'too slow to tell':name(course)} · GPS: ${me?'±'+Math.round(me.acc)+' m':'waiting'}`;else $('diag').textContent='';
+  if($('s0').hidden)$('diag').textContent=`Sound: ${ctx?.state==='running'?'on':'paused, tap the screen'} · Motion: ${tiltAt&&now-tiltAt<2000?'on':'none'} · Compass: ${northFrom==='compass'&&compass==null?'on':compass==null?'none':compassAcc<0?'unreliable here':speed>=.7&&!absolute?name(compass)+' (not used while moving)':name(compass)+(compassAcc>0?' ±'+Math.round(compassAcc)+'°':'')} · Phone faces: ${head==null?'?':name(head)} · Moving: ${course==null?'too slow to tell':name(course)} · GPS: ${me?'±'+Math.round(me.acc)+' m':'waiting'}`;else $('diag').textContent='';
   $('fix').disabled=course==null||rawHead==null;
   let rel=0;
   if(on&&me){
